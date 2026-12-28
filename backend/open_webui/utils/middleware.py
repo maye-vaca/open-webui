@@ -93,7 +93,11 @@ from open_webui.utils.context_compaction import (
     apply_summary_checkpoint,
     compact_messages,
     estimate_context_breakdown,
+    estimate_request_budget,
+    record_compaction_accounting,
+    replace_summary_in_messages,
     split_messages,
+    trim_compacted_prefix,
 )
 from open_webui.utils.files import (
     FILE_CONTENT_URL_PATTERN,
@@ -2561,13 +2565,39 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     # What the model is told is available, by the hidden tool that reports it; added after compaction, and only
     # when the history the model sees does not already end with the same manifest.
     manifests: dict[str, str] = {}
+    compaction_attempt = None
+    compacted_payload = None
 
     async def emit_initial_output():
         await event_emitter({'type': 'chat:completion', 'data': {'output': initial_output}})
 
     async def compact_history(messages: list[dict], summary_form_data: dict | None):
         """Compact the history, shown in this response's output while it runs; only a failure stays."""
-        split = await split_messages(messages, metadata, chat_system_prompt)
+        nonlocal compaction_attempt, compacted_payload
+        budget_payload = summary_form_data
+        if budget_payload is None:
+            restored_messages, restored_summary = await apply_summary_checkpoint(messages)
+            budget_payload = {
+                **form_data,
+                'messages': sanitize_tool_pairs(process_messages_with_output(
+                    restored_messages, reasoning_format=get_reasoning_format(model),
+                    include_file_context=metadata['include_file_context'],
+                )),
+            }
+            if restored_summary:
+                budget_payload['messages'] = add_or_update_system_message(
+                    f'[CONVERSATION SUMMARY]\n{restored_summary}', budget_payload['messages'], append=True
+                )
+        model_system = ((model.get('info') or {}).get('params') or {}).get('system')
+        split = await split_messages(messages, metadata, chat_system_prompt, budget_payload, model_system)
+        if split.compacted or split.status:
+            compaction_attempt = {
+                'before': split.budget,
+                'status': 'failed' if split.compacted else split.status,
+                'dropped': len(split.compacted), 'kept': len(split.messages),
+                'checkpoint_message_id': split.messages[0].get('id') if split.messages else None,
+            }
+        compaction_started = time.monotonic()
         item = None
         # A continued reply keeps its own output, so only a new one shows the compaction.
         if split.compacted and not metadata.get('assistant_message_id'):
@@ -2575,6 +2605,14 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             initial_output.append(item)
             await emit_initial_output()
         try:
+            if split.compacted and summary_form_data is not None:
+                compacted_count = len(sanitize_tool_pairs(process_messages_with_output(
+                    split.compacted, reasoning_format=get_reasoning_format(model),
+                    include_file_context=metadata['include_file_context'],
+                )))
+                compacted_payload = trim_compacted_prefix(form_data['messages'], history_messages, compacted_count)
+                if context_summary:
+                    replace_summary_in_messages(compacted_payload, context_summary, context_summary)
             result = await compact_messages(
                 request, summary_form_data, user, split, metadata, form_data['model'], request.app.state.MODELS
             )
@@ -2582,10 +2620,23 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             if item:
                 item['status'] = 'failed'
                 await emit_initial_output()
+            await event_emitter({
+                'type': 'status',
+                'data': {
+                    'action': 'context_compaction',
+                    'description': 'Context compaction failed; the previous checkpoint and full context were retained.',
+                    'error': True, 'done': True,
+                },
+            })
             raise
+        finally:
+            if compaction_attempt:
+                compaction_attempt['duration_ms'] = int((time.monotonic() - compaction_started) * 1000)
         if item:
             initial_output.remove(item)
             await emit_initial_output()
+        if compaction_attempt and split.compacted:
+            compaction_attempt['status'] = 'completed'
         return result
 
     compaction_messages = None
@@ -2646,7 +2697,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         except Exception:
             pass
 
-    if context_summary and compaction_messages is None:
+    if context_summary:
         form_data['messages'] = add_or_update_system_message(
             f'[CONVERSATION SUMMARY]\n{context_summary}', form_data['messages'], append=True
         )
@@ -3415,33 +3466,19 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
     if compaction_messages is not None:
         summary_form_data = {**form_data}
-        if context_summary:
-            summary_form_data['messages'] = add_or_update_system_message(
-                f'[CONVERSATION SUMMARY]\n{context_summary}',
-                [dict(message) for message in form_data['messages']],
-                append=True,
-            )
+        previous_summary = context_summary
         try:
             _, context_summary, compacted = await compact_history(compaction_messages, summary_form_data)
             if compacted:
-                # Compacted messages lead the history this request was built from.
-                compacted_count = len(
-                    sanitize_tool_pairs(
-                        process_messages_with_output(
-                            compacted,
-                            reasoning_format=get_reasoning_format(model),
-                            include_file_context=metadata['include_file_context'],
-                        )
-                    )
-                )
-                compacted_ids = {id(message) for message in history_messages[:compacted_count]}
-                form_data['messages'] = [
-                    message for message in form_data['messages'] if id(message) not in compacted_ids
-                ]
+                form_data['messages'] = compacted_payload
         except Exception:
             log.exception('Context compaction failed; continuing with full chat history')
 
-        if context_summary:
+        if context_summary and previous_summary and context_summary != previous_summary:
+            form_data['messages'] = replace_summary_in_messages(
+                form_data['messages'], previous_summary, context_summary
+            )
+        elif context_summary and not previous_summary:
             summary_content = f'[CONVERSATION SUMMARY]\n{context_summary}'
             form_data['messages'] = add_or_update_system_message(summary_content, form_data['messages'], append=True)
 
@@ -3479,6 +3516,13 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             await Chats.upsert_message_to_chat_by_id_and_message_id(
                 chat_id, message_id, {'contextBreakdown': context_breakdown}, touch=False
             )
+        if compaction_attempt:
+            try:
+                await record_compaction_accounting(
+                    metadata, event_emitter, after=context_breakdown, **compaction_attempt
+                )
+            except Exception:
+                log.exception('Could not publish context compaction accounting')
 
     return form_data, metadata, events, False
 
@@ -6757,6 +6801,10 @@ async def streaming_chat_response_handler(response, ctx):
 
                             new_form_data['messages'] = get_request_messages(messages)
                             item = None
+                            compaction_before = None
+                            compaction_status = 'failed'
+                            compaction_started = time.monotonic()
+                            compacted = []
                             try:
                                 user_messages = [
                                     (message, message.get('content'))
@@ -6777,7 +6825,13 @@ async def streaming_chat_response_handler(response, ctx):
                                         set_last_user_message_content(
                                             metadata.get('base_user_prompt') or user_message, [message]
                                         )
-                                    split = await split_messages(messages, metadata)
+                                    split = await split_messages(messages, metadata, form_data=new_form_data)
+                                    if split.compacted or split.status:
+                                        compaction_before = split.budget or estimate_request_budget(
+                                            messages, '', metadata.get('context_summary'), new_form_data
+                                        )
+                                    if split.status:
+                                        compaction_status = split.status
                                     if split.compacted:
                                         item = {
                                             'type': 'open_webui:context_compaction',
@@ -6820,12 +6874,37 @@ async def streaming_chat_response_handler(response, ctx):
                                         ),
                                         summary=context_summary,
                                     )
+                                    compaction_status = 'completed'
                                     await emit_output()
                             except Exception:
                                 if item:
                                     item['status'] = 'failed'
                                     await emit_output()
                                 log.exception('Tool loop context compaction failed; keeping the current context')
+                                await event_emitter({
+                                    'type': 'status',
+                                    'data': {
+                                        'action': 'context_compaction',
+                                        'description': (
+                                            'Context compaction failed; the previous checkpoint and full context were retained.'
+                                        ),
+                                        'error': True, 'done': True,
+                                    },
+                                })
+                            if compaction_before is not None:
+                                try:
+                                    await record_compaction_accounting(
+                                        metadata, event_emitter, compaction_before,
+                                        estimate_context_breakdown(new_form_data, context_summary),
+                                        status=compaction_status,
+                                        dropped=len(compacted) if compaction_status == 'completed' else 0,
+                                        kept=len(messages),
+                                        duration_ms=int((time.monotonic() - compaction_started) * 1000),
+                                        checkpoint_message_id=item.get('id') if item else None,
+                                        retained_call_id=item.get('call_id') if item else None,
+                                    )
+                                except Exception:
+                                    log.exception('Could not publish tool loop compaction accounting')
 
                         new_form_data = await convert_url_images_to_base64(new_form_data, user=user)
 
