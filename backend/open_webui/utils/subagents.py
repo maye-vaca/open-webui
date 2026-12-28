@@ -158,7 +158,11 @@ async def queue_user_message(
             # Checked under the lock the reply's own cleanup takes, so the message can't be left unanswered.
             if not reply or not (
                 await ChatMessages.has_queued_message(chat_id, parent_id)
-                or (reply.get('done') is False and await has_active_runs(request.app.state.redis, chat_id))
+                or (
+                    reply.get('done') is False
+                    and (reply.get('meta') or {}).get('run_id')
+                    in await list_run_ids_by_item_id(request.app.state.redis, chat_id)
+                )
             ):
                 return False
             message = {

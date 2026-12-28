@@ -1333,6 +1333,8 @@ async def chat_completion(
         for assistant_message in message_ids:
             assistant_message['meta'] = {
                 **({'run_id': str(uuid4())} if metadata.get('session_id') else {}),
+                'lifecycle_admitted': True,
+                'lifecycle_generation': uuid4().hex,
                 'response_started_at': time.time(),
             }
             # Agent models disappear with their machine.
@@ -1593,7 +1595,9 @@ async def chat_completion(
                             raise HTTPException(status_code=400, detail='Invalid response ID.')
                         metadata['user_message_id'] = message.get('parentId')
                     else:
-                        turn = await Chats.insert_chat_turn(chat_id, user, user_message, message_ids)
+                        from open_webui.utils.chat_lifecycle import insert_chat_turn
+
+                        turn = await insert_chat_turn(chat_id, user, user_message, message_ids)
                         event_emitter = await get_event_emitter(
                             {**metadata, 'message_id': turn['currentId']}, update_db=False
                         )
@@ -1671,23 +1675,17 @@ async def chat_completion(
             detail=str(e),
         )
 
-    async def continue_assistant_message(message_id, run_id):
+    async def continue_assistant_message(message_id, run_id, generation):
         """Mark a continued assistant message as running under its new run, before the run starts."""
         if not (is_saved_chat_id(metadata.get('chat_id')) and metadata.get('assistant_message_id')):
             return
-        async with Chats.edit_message_output(metadata['chat_id'], message_id) as message:
-            if message is not None:
-                # Continuations retain the original start, including approval pauses.
-                # A historical response without a recorded start remains unknown.
-                response_meta = dict(message.get('meta') or {})
-                response_meta.pop('response_ended_at', None)
-                if run_id:
-                    response_meta['run_id'] = run_id
-                message['meta'] = response_meta
-                message['done'] = False
-                message['error'] = None
-                if agent_model:
-                    message['modelName'] = agent_model['name']
+        from open_webui.utils.chat_lifecycle import admit_continuation
+
+        await admit_continuation(
+            metadata['chat_id'], message_id, run_id, generation=generation,
+            resume_ticket=getattr(request.state, 'lifecycle_resume_ticket', None),
+            model_name=agent_model['name'] if agent_model else None,
+        )
 
     async def process_chat(request, form_data, user, metadata, model, tasks=None):
         error_detail = None
@@ -1925,10 +1923,14 @@ async def chat_completion(
                 'chat_context': copy.deepcopy(metadata['chat_context']),
                 'message_id': assistant_message_id,
                 'run_id': assistant_message['meta']['run_id'],
+                'lifecycle_generation': assistant_message['meta']['lifecycle_generation'],
             }
 
             # New replies were saved with their run; a continuation is saved before its run starts.
-            await continue_assistant_message(assistant_message_id, assistant_message['meta']['run_id'])
+            await continue_assistant_message(
+                assistant_message_id, assistant_message['meta']['run_id'],
+                assistant_message['meta']['lifecycle_generation'],
+            )
 
             # Per-model form_data: own model
             model_form_data = {
@@ -1999,9 +2001,13 @@ async def chat_completion(
     else:
         # Legacy/direct: single model, synchronous
         metadata['message_id'] = message_ids[0]['message_id']
+        metadata['lifecycle_generation'] = message_ids[0]['meta']['lifecycle_generation']
         try:
             if metadata['message_id']:
-                await continue_assistant_message(metadata['message_id'], message_ids[0]['meta'].get('run_id'))
+                await continue_assistant_message(
+                    metadata['message_id'], message_ids[0]['meta'].get('run_id'),
+                    metadata['lifecycle_generation'],
+                )
             return await process_chat(request, form_data, user, metadata, model, tasks)
         except HTTPException:
             raise
@@ -2026,11 +2032,18 @@ async def resolve_chat_message_tool_call(
     if resolution['resume'] is None:
         return {'status': True, 'chat_id': id, 'message_id': message_id, 'run_ids': []}
     request.state.tool_approval_resume = (id, message_id, resolution['resume'])
+    request.state.lifecycle_resume_ticket = resolution['resume_ticket']
     try:
         payload = await build_tool_approval_resume_payload(id, message_id, chat=resolution['chat'])
         result = await chat_completion(request, payload, user)
+    except (Exception, asyncio.CancelledError):
+        from open_webui.utils.chat_lifecycle import release_resume_claim
+
+        await asyncio.shield(release_resume_claim(id, message_id, resolution['resume_ticket']))
+        raise
     finally:
         del request.state.tool_approval_resume
+        del request.state.lifecycle_resume_ticket
     return {
         'status': True,
         'chat_id': id,

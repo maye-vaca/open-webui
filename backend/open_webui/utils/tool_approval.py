@@ -11,6 +11,12 @@ from open_webui.models.config import Config
 from open_webui.models.users import Users
 from open_webui.socket.main import get_event_emitter
 from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.chat_lifecycle import (
+    STALE_CONTINUATION,
+    edit_lifecycle_message,
+    ensure_current_continuation,
+    is_stale,
+)
 
 
 class ResolveToolCallForm(BaseModel):
@@ -77,7 +83,9 @@ async def resolve_tool_call_output(
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
         )
 
-    async with Chats.edit_message_output(chat_id, message_id) as message:
+    conflict = False
+    resume_ticket = None
+    async with edit_lifecycle_message(chat_id, message_id) as (message, messages, _):
         if not message:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
 
@@ -182,10 +190,11 @@ async def resolve_tool_call_output(
                 }
             )
 
-        message['done'] = False
+        conflict = is_stale(messages, message)
+        message['done'] = conflict
         pending = pending_tool_calls(output)
         resume = None
-        if not active:
+        if not active and not conflict:
             if form_data.action == 'approve':
                 resume = 'tools'
             elif not pending:
@@ -198,6 +207,11 @@ async def resolve_tool_call_output(
                 ).get('tool_approval_mode')
                 if mode == 'auto':
                     resume = 'tools'
+        if resume:
+            resume_ticket = uuid4().hex
+            message['meta'] = {
+                **(message.get('meta') or {}), 'lifecycle_resume_ticket': resume_ticket,
+            }
 
     event_emitter = await get_event_emitter(
         {
@@ -208,12 +222,22 @@ async def resolve_tool_call_output(
         update_db=False,
     )
     if event_emitter:
-        await event_emitter({'type': 'chat:completion', 'data': {'output': output}})
+        await event_emitter({
+            'type': 'chat:completion',
+            'data': {'output': output, **({'done': True} if conflict else {})},
+        })
 
-    return {'chat': chat, 'output': output, 'resume': resume}
+    if conflict:
+        # Raising inside the transaction would roll back the recorded answer.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'The answer or decision was saved. {STALE_CONTINUATION}',
+        )
+    return {'chat': chat, 'output': output, 'resume': resume, 'resume_ticket': resume_ticket}
 
 
 async def build_tool_approval_resume_payload(chat_id: str, message_id: str, chat=None) -> dict:
+    await ensure_current_continuation(chat_id, message_id)
     chat = chat or await Chats.get_chat_by_id(chat_id)
     if not chat:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)

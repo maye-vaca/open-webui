@@ -3913,6 +3913,7 @@ async def pause_for_tool_approval(chat_id: str, message_id: str, output: list[di
             'output': output,
             'meta': {
                 **(metadata.get('tool_approval') or {}),
+                'lifecycle_paused_generation': metadata.get('lifecycle_generation'),
                 'session_id': metadata.get('session_id'),
                 'tool_ids': metadata.get('tool_ids') or [],
                 'skill_ids': metadata.get('skill_ids') or [],
