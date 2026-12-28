@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import logging
 import re
+import time
 from dataclasses import dataclass
 from itertools import takewhile
 from typing import Any
@@ -17,7 +18,6 @@ from open_webui.utils.misc import (
     get_content_from_message,
     get_last_user_message,
     get_message_list,
-    get_system_message,
     get_system_prompt_from_message,
     is_empty_reply,
 )
@@ -73,9 +73,14 @@ class MessageSplit:
     summary: str | None
     compacted: list[dict]
     messages: list[dict]
+    status: str | None = None
+    budget: dict | None = None
 
 
-async def split_messages(messages: list[dict], metadata: dict, system_prompt: str = '') -> MessageSplit:
+async def split_messages(
+    messages: list[dict], metadata: dict, system_prompt: str = '',
+    form_data: dict | None = None, model_system: str | None = None,
+) -> MessageSplit:
     """Divide messages at the compaction boundary; under the threshold nothing is compacted."""
     config = await _load_config()
     if not config['enable']:
@@ -86,16 +91,23 @@ async def split_messages(messages: list[dict], metadata: dict, system_prompt: st
 
     messages, summary = _apply_latest_summary_checkpoint(messages)
     system_prompt = system_prompt or (get_system_prompt_from_message(system_messages[0]) if system_messages else '')
+    summary = summary or metadata.get('context_summary')
     token_threshold = _resolve_token_threshold(config['token_threshold'], config['token_cap'], metadata)
-    if token_threshold <= 0 or _estimate_request_tokens(messages, system_prompt, summary) <= token_threshold:
+    budget = estimate_request_budget(messages, system_prompt, summary, form_data, model_system)
+    if token_threshold <= 0 or budget['input_tokens'] <= token_threshold:
         return MessageSplit(system_messages, summary, [], messages)
 
-    # A tool loop's messages carry the turn's summary only in the system message.
-    summary = summary or metadata.get('context_summary')
     boundary = _find_compaction_boundary(messages, config['retention_percentage'])
+    minimum_input = budget['system'] + budget['tools'] + _estimate_messages_tokens(messages[boundary:])
+    budget = {
+        **budget, 'minimum_input_tokens': minimum_input,
+        'compaction_input_threshold': token_threshold, 'compaction_input_cap': config['token_cap'],
+    }
+    if minimum_input >= token_threshold:
+        return MessageSplit(system_messages, summary, [], messages, 'skipped_irreducible', budget)
     if not messages[:boundary] or not messages[boundary:]:
         return MessageSplit(system_messages, summary, [], messages)
-    return MessageSplit(system_messages, summary, messages[:boundary], messages[boundary:])
+    return MessageSplit(system_messages, summary, messages[:boundary], messages[boundary:], budget=budget)
 
 
 async def compact_messages(
@@ -124,6 +136,7 @@ async def compact_messages(
         (await _load_config())['prompt_template'],
         bypass_system_prompt,
     )
+    new_summary = _validate_summary_text(new_summary)
 
     chat_id = metadata.get('chat_id')
     checkpoint = split.messages[0]
@@ -204,9 +217,13 @@ async def compact_chat_branch(request, user, chat: Any, model_id: str, models: d
         return {'ok': True, 'compacted': False, 'reason': 'empty'}
 
     history, summary = _apply_latest_summary_checkpoint(get_message_list(messages_map, current_id))
-    compacted, messages = history[:-1], history[-1:]
+    boundary = max((idx for idx in _tool_safe_boundaries(history) if idx < len(history)), default=0)
+    compacted, messages = history[:boundary], history[boundary:]
     if not compacted:
         return {'ok': True, 'compacted': False, 'reason': 'too_short'}
+    checkpoint_id = messages[0].get('id') or (current_id if len(messages) == 1 else None)
+    if not checkpoint_id:
+        raise ValueError('No safe persisted boundary for context compaction')
 
     new_summary = await _generate_summary(
         request,
@@ -219,8 +236,9 @@ async def compact_chat_branch(request, user, chat: Any, model_id: str, models: d
         summary,
         config['prompt_template'],
     )
+    new_summary = _validate_summary_text(new_summary)
     await Chats.upsert_message_to_chat_by_id_and_message_id(
-        chat.id, current_id, {'contextSummary': new_summary, 'contextSummaryReplyId': None}, touch=False
+        chat.id, checkpoint_id, {'contextSummary': new_summary, 'contextSummaryReplyId': None}, touch=False
     )
 
     return {
@@ -272,11 +290,22 @@ def _resolve_token_threshold(global_threshold: int, global_cap: int, metadata: d
 
 
 def _usage_token_count(usage: dict) -> int:
+    if usage.get('incomplete'):
+        return 0
+    try:
+        return _complete_usage_token_count(usage)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _complete_usage_token_count(usage: dict) -> int:
     prompt_tokens = int(usage.get('prompt_tokens') or usage.get('prompt_eval_count') or 0)
     if not prompt_tokens and (usage.get('prompt_n') is not None or usage.get('cache_n') is not None):
         prompt_tokens = int(usage.get('prompt_n') or 0) + int(usage.get('cache_n') or 0)
     if not prompt_tokens:
         prompt_tokens = int(usage.get('input_tokens') or 0)
+    if prompt_tokens <= 0:
+        return 0
 
     completion_tokens = int(
         usage.get('completion_tokens')
@@ -285,7 +314,7 @@ def _usage_token_count(usage: dict) -> int:
         or usage.get('predicted_n')
         or 0
     )
-    return prompt_tokens + completion_tokens
+    return prompt_tokens + max(0, completion_tokens)
 
 
 async def get_chat_context_usage(chat: Any, model_id: str | None = None) -> dict | None:
@@ -324,24 +353,157 @@ def _build_context_usage(tokens: int, threshold: int) -> dict:
 
 
 def estimate_context_breakdown(form_data: dict, summary: str | None, model_system: str | None = None) -> dict:
-    """Estimated tokens of the request parts that are not conversation.
+    """Approximate request components, including conversation and explicit output headroom.
 
     model_system is the model's own system prompt, which provider routes add after this runs.
     """
-    system_message = get_system_message(form_data.get('messages', []))
-    system_tokens = _estimate_tokens(get_system_prompt_from_message(system_message)) if system_message else 0
+    system_tokens = sum(
+        _estimate_tokens(get_system_prompt_from_message(message))
+        for message in form_data.get('messages', []) if message.get('role') == 'system'
+    )
     # The summary rides in the system message as its last block.
     summary_tokens = _estimate_tokens(f'[CONVERSATION SUMMARY]\n{summary}') if summary else 0
-    return {
+    parts = {
         'system': max(0, system_tokens - summary_tokens) + _estimate_tokens(model_system or ''),
         'summary': summary_tokens,
         'tools': _estimate_tokens(form_data.get('tools')),
+        'messages': _estimate_messages_tokens(
+            [message for message in form_data.get('messages', []) if message.get('role') != 'system']
+        ),
     }
+    reserve = _output_reserve(form_data)
+    capacity = _parse_positive_int((form_data.get('options') or {}).get('num_ctx'))
+    return {
+        **parts, 'source': 'estimated', 'input_tokens': sum(parts.values()),
+        'output_reserve': reserve, 'output_reserve_source': 'explicit_limit' if reserve else 'unspecified',
+        'budget_tokens': sum(parts.values()) + reserve,
+        'provider_formatting': 'not_measured', 'capacity_tokens': capacity,
+        'capacity_source': 'request.options.num_ctx' if capacity else 'unavailable',
+        'capacity_safety': 'not_verified',
+    }
+
+
+def _output_reserve(form_data: dict) -> int:
+    options = form_data.get('options') or {}
+    for value in (
+        form_data.get('max_completion_tokens'), form_data.get('max_output_tokens'),
+        form_data.get('max_tokens'), options.get('num_predict'), options.get('max_tokens'),
+    ):
+        if (parsed := _parse_positive_int(value)) is not None:
+            return parsed
+    return 0
+
+
+def estimate_request_budget(
+    messages: list[dict], system_prompt: str, summary: str | None,
+    form_data: dict | None = None, model_system: str | None = None,
+) -> dict:
+    payload = form_data if form_data is not None else {
+        'messages': [
+            {'role': 'system', 'content': system_prompt},
+            *([{'role': 'system', 'content': f'[CONVERSATION SUMMARY]\n{summary}'}] if summary else []),
+            *messages,
+        ],
+    }
+    breakdown = estimate_context_breakdown(payload, summary, model_system)
+    for idx in range(len(messages) - 1, -1, -1):
+        if tokens := _reported_tokens(messages[idx]):
+            input_tokens = tokens + _estimate_messages_tokens(messages[idx + 1:])
+            return {
+                **breakdown, 'source': 'provider_usage_plus_estimated_delta',
+                'input_tokens': input_tokens, 'budget_tokens': input_tokens + breakdown['output_reserve'],
+            }
+    return breakdown
+
+
+async def record_compaction_accounting(
+    metadata: dict, event_emitter, before: dict, after: dict, *, status: str, dropped: int, kept: int,
+    duration_ms: int | None = None, checkpoint_message_id: str | None = None, retained_call_id: str | None = None,
+) -> None:
+    config = await _load_config()
+    accounting = {
+        'status': status, 'chat_id': metadata.get('chat_id'), 'message_id': metadata.get('message_id'),
+        'user_message_id': metadata.get('user_message_id'), 'run_id': metadata.get('run_id'),
+        'recorded_at': time.time(), 'duration_ms': duration_ms,
+        'checkpoint_message_id': checkpoint_message_id, 'retained_call_id': retained_call_id,
+        'threshold': before.get('compaction_input_threshold') or _resolve_token_threshold(
+            config['token_threshold'], config['token_cap'], metadata
+        ),
+        'token_cap': before.get('compaction_input_cap') or config['token_cap'],
+        'before': before, 'after': after,
+        'dropped_messages': dropped if status == 'completed' else 0, 'kept_messages': kept,
+    }
+    log.info('Context compaction accounting: %s', JSONCodec.dumps(accounting))
+    await event_emitter({
+        'type': 'chat:completion',
+        'data': {'context_breakdown': after, 'context_compaction_accounting': accounting},
+    })
+    if status == 'skipped_irreducible':
+        await event_emitter({
+            'type': 'status',
+            'data': {
+                'action': 'context_compaction',
+                'description': (
+                    'Context compaction skipped: fixed schema/system input and retained messages exhaust the input '
+                    'compaction budget. Full context retained; output reserve is separate. '
+                    'Model capacity safety and bounded history growth are not verified.'
+                ),
+                'severity': 'warning', 'error': False, 'done': True,
+            },
+        })
+    if is_saved_chat_id(metadata.get('chat_id')) and metadata.get('message_id'):
+        await Chats.upsert_message_to_chat_by_id_and_message_id(
+            metadata['chat_id'], metadata['message_id'],
+            {'contextBreakdown': after, 'contextCompactionAccounting': accounting}, touch=False,
+        )
+
+
+def replace_summary_in_messages(messages: list[dict], previous_summary: str, summary: str) -> list[dict]:
+    old = f'[CONVERSATION SUMMARY]\n{previous_summary}'
+    new = f'[CONVERSATION SUMMARY]\n{summary}'
+    replaced = 0
+    result = []
+    for message in messages:
+        content = message.get('content')
+        if message.get('role') == 'system':
+            if isinstance(content, str):
+                replaced += content.count(old)
+                message = {**message, 'content': content.replace(old, new)}
+            elif isinstance(content, list):
+                parts = []
+                for part in content:
+                    if isinstance(part, dict) and isinstance(part.get('text'), str):
+                        replaced += part['text'].count(old)
+                        part = {**part, 'text': part['text'].replace(old, new)}
+                    parts.append(part)
+                message = {**message, 'content': parts}
+        result.append(message)
+    if replaced != 1:
+        raise ValueError('The previous context summary was changed by request processing')
+    return result
+
+
+def trim_compacted_prefix(messages: list[dict], history: list[dict], count: int) -> list[dict]:
+    conversation = [message for message in messages if message.get('role') != 'system']
+    if len(conversation) < count or len(history) < count or any(
+        actual != original for actual, original in zip(conversation[:count], history[:count])
+    ):
+        raise ValueError('Request processing changed the history compaction boundary')
+    result = []
+    for message in messages:
+        if count and message.get('role') != 'system':
+            count -= 1
+        else:
+            result.append(message)
+    return result
 
 
 def _get_context_summary_from_message(message: dict) -> str | None:
     value = message.get('contextSummary') or message.get('context_summary')
-    return value if isinstance(value, str) and value.strip() else None
+    try:
+        return _validate_summary_text(value)
+    except ValueError:
+        return None
 
 
 def _apply_latest_summary_checkpoint(messages: list[dict]) -> tuple[list[dict], str | None]:
@@ -373,7 +535,9 @@ def _apply_latest_summary_checkpoint(messages: list[dict]) -> tuple[list[dict], 
             (
                 item
                 for item in reversed(message.get('output') or [])
-                if item.get('type') == 'open_webui:context_compaction' and item.get('summary')
+                if item.get('type') == 'open_webui:context_compaction'
+                and item.get('status') == 'completed'
+                and _get_context_summary_from_message({'contextSummary': item.get('summary')})
             ),
             None,
         )
@@ -451,7 +615,21 @@ def _find_compaction_boundary(messages: list[dict], retention_percentage: int = 
         boundaries = [idx for idx, message in enumerate(messages) if message.get('role') == 'user'][1:]
         # The first later user turn stays a valid boundary even inside the retained share.
         target = max(target, min(boundaries, default=0))
-    return next((idx for idx in reversed(boundaries) if idx <= target), 0)
+    safe = set(_tool_safe_boundaries(messages))
+    return next((idx for idx in reversed(boundaries) if idx <= target and idx in safe), 0)
+
+
+def _tool_safe_boundaries(messages: list[dict]) -> list[int]:
+    pending = set()
+    boundaries = []
+    for idx, message in enumerate(messages):
+        if not pending and message.get('role') != 'tool':
+            boundaries.append(idx)
+        if message.get('role') == 'assistant':
+            pending.update(call.get('id') for call in message.get('tool_calls') or [] if call.get('id'))
+        elif message.get('role') == 'tool':
+            pending.discard(message.get('tool_call_id'))
+    return boundaries
 
 
 async def _generate_summary(
@@ -559,9 +737,8 @@ async def _generate_summary(
             )
         except Exception:
             response = None
-        text = _response_text(response).strip()
-        if text:
-            return text
+        if response is not None:
+            return _response_text(response)
 
     prompt = await render_prompt(summary_prompt_template)
     payload = {
@@ -573,16 +750,7 @@ async def _generate_summary(
 
     payload = apply_params_to_form_data(payload, models[compaction_model_id], system_model_params)
     response = await generate_chat_completion(request, form_data=payload, user=user)
-    text = _response_text(response).strip()
-    if text:
-        return text
-
-    parts = [summary] if summary else []
-    for message in compacted:
-        content = get_content_from_message(message)
-        if content:
-            parts.append(f'- {message.get("role", "unknown")}: {content[:500]}')
-    return '\n'.join(parts)[:4000]
+    return _response_text(response)
 
 
 def _message_prefix(message: dict) -> str:
@@ -598,27 +766,62 @@ def _response_text(response: Any) -> str:
         response = response[0]
 
     if isinstance(response, JSONResponse):
+        if response.status_code >= 400:
+            raise ValueError('Context compaction provider returned an error')
         try:
             response = JSONCodec.loads(response.body.decode('utf-8', 'replace'))
-        except Exception:
-            return ''
+        except Exception as exc:
+            raise ValueError('Invalid context compaction provider response') from exc
 
-    if not isinstance(response, dict):
-        return ''
+    if not isinstance(response, dict) or response.get('error'):
+        raise ValueError('Invalid context compaction provider response')
+    if response.get('status') not in (None, 'completed') or response.get('incomplete_details'):
+        raise ValueError('Context compaction did not complete')
 
     choices = response.get('choices') or []
     if choices:
+        if not isinstance(choices, list) or not isinstance(choices[0], dict):
+            raise ValueError('Invalid context compaction choice')
+        if choices[0].get('finish_reason') != 'stop':
+            raise ValueError('Context compaction did not finish normally')
         message = choices[0].get('message') or {}
-        if message.get('tool_calls'):
-            return ''
-        return message.get('content') or message.get('reasoning_content') or ''
+        if not isinstance(message, dict) or message.get('tool_calls') or message.get('refusal'):
+            raise ValueError('Context compaction returned no final summary')
+        return _validate_summary_text(message.get('content'))
 
+    if response.get('status') != 'completed':
+        raise ValueError('Context compaction has no completed output')
     parts = []
     for item in response.get('output') or []:
+        if isinstance(item, dict) and item.get('type') == 'reasoning':
+            continue
+        if not isinstance(item, dict) or item.get('type') != 'message' or item.get('status') not in (None, 'completed'):
+            raise ValueError('Context compaction returned non-final output')
         for content in item.get('content') or []:
-            if isinstance(content, dict):
-                parts.append(content.get('text') or content.get('content') or '')
-    return '\n'.join(part for part in parts if part)
+            if not isinstance(content, dict) or content.get('type') not in ('output_text', 'text'):
+                raise ValueError('Context compaction returned non-text output')
+            parts.append(_validate_summary_text(content.get('text')))
+    return _validate_summary_text('\n'.join(parts))
+
+
+def _validate_summary_text(text: Any) -> str:
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError('Context compaction returned an empty summary')
+    text = text.strip()
+    candidate = text
+    if candidate.startswith('```') and candidate.endswith('```'):
+        candidate = candidate.partition('\n')[2].rsplit('```', 1)[0].strip()
+    try:
+        value = JSONCodec.loads(candidate)
+    except (TypeError, ValueError):
+        value = None
+    if isinstance(value, dict) and (
+        value.get('error') or value.get('errors') or value.get('object') == 'error'
+        or value.get('type') == 'error' or value.get('ok') is False or value.get('success') is False
+        or value.get('status') in ('error', 'failed', 'cancelled', 'canceled', 'incomplete', 'in_progress')
+    ):
+        raise ValueError('Context compaction returned an error-shaped summary')
+    return text
 
 
 def _estimate_messages_tokens(messages: list[dict]) -> int:
@@ -630,7 +833,9 @@ def _estimate_messages_tokens(messages: list[dict]) -> int:
             for item in content:
                 if not isinstance(item, dict):
                     total += _estimate_tokens(item)
-                elif item.get('type') in {'image', 'image_url', 'input_audio', 'video_url'}:
+                elif item.get('type') in {
+                    'image', 'image_url', 'input_image', 'input_audio', 'video_url', 'input_video',
+                }:
                     total += 1000
                 else:
                     total += _estimate_tokens(item.get('text') or item.get('content') or item)
