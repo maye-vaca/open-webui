@@ -219,6 +219,8 @@ class CompactionTests(unittest.IsolatedAsyncioTestCase):
             'time': __import__('time'), 'metadata': {'include_file_context': False},
             'form_data': payload, 'history_messages': history, 'context_summary': None,
             'model': {'id': 'model'}, 'chat_system_prompt': '',
+            'context_budget_policy': None, 'ContextCompactionError': compaction.ContextCompactionError,
+            'record_compaction_failure': AsyncMock(),
             'split_messages': AsyncMock(return_value=split), 'compact_messages': completion,
             'sanitize_tool_pairs': lambda messages: messages,
             'process_messages_with_output': lambda messages, **kwargs: messages,

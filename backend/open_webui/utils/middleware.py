@@ -90,6 +90,11 @@ from open_webui.utils.chat import generate_chat_completion
 from open_webui.utils.chat_id import is_saved_chat_id, is_temporary_chat_id
 from open_webui.utils.code_interpreter import execute_code_jupyter
 from open_webui.utils.context_compaction import (
+    ContextCompactionError,
+    apply_context_budget_policy,
+    ensure_context_capacity,
+    resolve_context_budget_policy,
+    record_compaction_failure,
     apply_summary_checkpoint,
     compact_messages,
     estimate_context_breakdown,
@@ -2461,6 +2466,8 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
     payload_tools = form_data.get('tools', None)  # snapshot before filters
     form_data = apply_params_to_form_data(form_data, model)
+    context_budget_policy = resolve_context_budget_policy(model)
+    apply_context_budget_policy(form_data, context_budget_policy)
     log.debug('form_data: %s', form_data)
 
     # Guided regeneration: extract before it reaches the LLM provider
@@ -2589,7 +2596,16 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     f'[CONVERSATION SUMMARY]\n{restored_summary}', budget_payload['messages'], append=True
                 )
         model_system = ((model.get('info') or {}).get('params') or {}).get('system')
-        split = await split_messages(messages, metadata, chat_system_prompt, budget_payload, model_system)
+        try:
+            split = await split_messages(
+                messages, metadata, chat_system_prompt, budget_payload, model_system, context_budget_policy
+            )
+        except ContextCompactionError as error:
+            try:
+                await record_compaction_failure(metadata, event_emitter, error)
+            except Exception:
+                log.exception('Could not publish initial compaction failure accounting')
+            raise
         if split.compacted or split.status:
             compaction_attempt = {
                 'before': split.budget,
@@ -2616,7 +2632,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             result = await compact_messages(
                 request, summary_form_data, user, split, metadata, form_data['model'], request.app.state.MODELS
             )
-        except Exception:
+        except Exception as error:
             if item:
                 item['status'] = 'failed'
                 await emit_initial_output()
@@ -2628,6 +2644,15 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                     'error': True, 'done': True,
                 },
             })
+            if context_budget_policy:
+                try:
+                    await record_compaction_failure(metadata, event_emitter, error, split.budget)
+                except Exception:
+                    log.exception('Could not publish initial summary failure accounting')
+                raise ContextCompactionError(
+                    'Context compaction failed; full history retained and request paused.',
+                    budget=getattr(error, 'budget', None) or split.budget,
+                ) from error
             raise
         finally:
             if compaction_attempt:
@@ -2659,6 +2684,8 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             else:
                 compaction_messages = form_data.get('messages', [])
                 form_data['messages'], context_summary = await apply_summary_checkpoint(compaction_messages)
+        except ContextCompactionError:
+            raise
         except Exception:
             compaction_messages = None
             log.exception('Context compaction failed; continuing with full chat history')
@@ -3471,6 +3498,8 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             _, context_summary, compacted = await compact_history(compaction_messages, summary_form_data)
             if compacted:
                 form_data['messages'] = compacted_payload
+        except ContextCompactionError:
+            raise
         except Exception:
             log.exception('Context compaction failed; continuing with full chat history')
 
@@ -3509,7 +3538,8 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     message_id = metadata.get('message_id')
     if message_id and (is_saved_chat_id(chat_id) or is_temporary_chat_id(chat_id)):
         context_breakdown = estimate_context_breakdown(
-            form_data, context_summary, ((model.get('info') or {}).get('params') or {}).get('system')
+            form_data, context_summary, ((model.get('info') or {}).get('params') or {}).get('system'),
+            context_budget_policy,
         )
         await event_emitter({'type': 'chat:completion', 'data': {'context_breakdown': context_breakdown}})
         if is_saved_chat_id(chat_id):
@@ -3524,6 +3554,19 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             except Exception:
                 log.exception('Could not publish context compaction accounting')
 
+    if context_budget_policy:
+        apply_context_budget_policy(form_data, context_budget_policy)
+        try:
+            ensure_context_capacity(estimate_context_breakdown(
+                form_data, context_summary, ((model.get('info') or {}).get('params') or {}).get('system'),
+                context_budget_policy,
+            ), input_cap=context_budget_policy['input_compaction_cap'])
+        except ContextCompactionError as error:
+            try:
+                await record_compaction_failure(metadata, event_emitter, error)
+            except Exception:
+                log.exception('Could not publish final request capacity accounting')
+            raise
     return form_data, metadata, events, False
 
 
@@ -4792,6 +4835,7 @@ async def streaming_chat_response_handler(response, ctx):
 
     user = ctx['user']
     model = ctx['model']
+    context_budget_policy = resolve_context_budget_policy(model)
 
     metadata = ctx['metadata']
     events = ctx['events']
@@ -6826,7 +6870,10 @@ async def streaming_chat_response_handler(response, ctx):
                                         set_last_user_message_content(
                                             metadata.get('base_user_prompt') or user_message, [message]
                                         )
-                                    split = await split_messages(messages, metadata, form_data=new_form_data)
+                                    apply_context_budget_policy(new_form_data, context_budget_policy)
+                                    split = await split_messages(
+                                        messages, metadata, form_data=new_form_data, budget_policy=context_budget_policy
+                                    )
                                     if split.compacted or split.status:
                                         compaction_before = split.budget or estimate_request_budget(
                                             messages, '', metadata.get('context_summary'), new_form_data
@@ -6877,7 +6924,7 @@ async def streaming_chat_response_handler(response, ctx):
                                     )
                                     compaction_status = 'completed'
                                     await emit_output()
-                            except Exception:
+                            except Exception as error:
                                 if item:
                                     item['status'] = 'failed'
                                     await emit_output()
@@ -6892,11 +6939,24 @@ async def streaming_chat_response_handler(response, ctx):
                                         'error': True, 'done': True,
                                     },
                                 })
+                                if context_budget_policy:
+                                    try:
+                                        await record_compaction_failure(
+                                            metadata, event_emitter, error, compaction_before
+                                        )
+                                    except Exception:
+                                        log.exception('Could not publish tool loop failure accounting')
+                                    raise ContextCompactionError(
+                                        'Context compaction failed; full history retained and tool loop paused.',
+                                        budget=getattr(error, 'budget', None) or compaction_before,
+                                    ) from error
                             if compaction_before is not None:
                                 try:
                                     await record_compaction_accounting(
                                         metadata, event_emitter, compaction_before,
-                                        estimate_context_breakdown(new_form_data, context_summary),
+                                        estimate_context_breakdown(
+                                            new_form_data, context_summary, budget_policy=context_budget_policy
+                                        ),
                                         status=compaction_status,
                                         dropped=len(compacted) if compaction_status == 'completed' else 0,
                                         kept=len(messages),
@@ -6925,6 +6985,18 @@ async def streaming_chat_response_handler(response, ctx):
                         if final_answer_requested:
                             new_form_data = final_answer_payload(new_form_data)
                         new_form_data = normalize_messages_for_model(new_form_data)
+                        if context_budget_policy:
+                            apply_context_budget_policy(new_form_data, context_budget_policy)
+                            try:
+                                ensure_context_capacity(estimate_context_breakdown(
+                                    new_form_data, None, budget_policy=context_budget_policy
+                                ), input_cap=context_budget_policy['input_compaction_cap'])
+                            except ContextCompactionError as error:
+                                try:
+                                    await record_compaction_failure(metadata, event_emitter, error)
+                                except Exception:
+                                    log.exception('Could not publish final tool-request capacity accounting')
+                                raise
 
                         res = await generate_chat_completion(
                             request,

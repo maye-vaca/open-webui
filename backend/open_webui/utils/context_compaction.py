@@ -12,6 +12,13 @@ from fastapi.responses import JSONResponse
 from open_webui.models.chats import Chats
 from open_webui.models.config import Config
 from open_webui.utils.chat_id import is_saved_chat_id
+from open_webui.utils.context_budget import (
+    ContextCompactionError,
+    ContextCompactionCapacityError,
+    apply_context_budget_policy,
+    ensure_context_capacity,
+    resolve_context_budget_policy,
+)
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import (
     convert_output_to_messages,
@@ -80,9 +87,17 @@ class MessageSplit:
 async def split_messages(
     messages: list[dict], metadata: dict, system_prompt: str = '',
     form_data: dict | None = None, model_system: str | None = None,
+    budget_policy: dict | None = None,
 ) -> MessageSplit:
     """Divide messages at the compaction boundary; under the threshold nothing is compacted."""
     config = await _load_config()
+    if budget_policy:
+        if not config['enable']:
+            raise ContextCompactionError('Context compaction must be enabled for the configured model policy')
+        config = {
+            **config, 'token_threshold': budget_policy['input_compaction_threshold'],
+            'token_cap': budget_policy['input_compaction_cap'],
+        }
     if not config['enable']:
         return MessageSplit([], None, [], messages)
 
@@ -93,17 +108,34 @@ async def split_messages(
     system_prompt = system_prompt or (get_system_prompt_from_message(system_messages[0]) if system_messages else '')
     summary = summary or metadata.get('context_summary')
     token_threshold = _resolve_token_threshold(config['token_threshold'], config['token_cap'], metadata)
-    budget = estimate_request_budget(messages, system_prompt, summary, form_data, model_system)
+    if budget_policy:
+        token_threshold = max(token_threshold, budget_policy['input_compaction_threshold'])
+    budget = estimate_request_budget(messages, system_prompt, summary, form_data, model_system, budget_policy)
     if token_threshold <= 0 or budget['input_tokens'] <= token_threshold:
+        if budget_policy:
+            ensure_context_capacity(budget, input_cap=config['token_cap'])
         return MessageSplit(system_messages, summary, [], messages)
 
     boundary = _find_compaction_boundary(messages, config['retention_percentage'])
-    minimum_input = budget['system'] + budget['tools'] + _estimate_messages_tokens(messages[boundary:])
+    retained_input = _estimate_messages_tokens(messages[boundary:])
+    summary_reserve = budget_policy['summary_output_tokens'] if budget_policy else 0
+    summary_framing = _estimate_tokens('[CONVERSATION SUMMARY]\n') if budget_policy else 0
+    minimum_input = budget['system'] + budget['tools'] + retained_input + summary_reserve + summary_framing
     budget = {
         **budget, 'minimum_input_tokens': minimum_input,
         'compaction_input_threshold': token_threshold, 'compaction_input_cap': config['token_cap'],
+        'retained_input_tokens': retained_input, 'retained_message_count': len(messages) - boundary,
+        'compacted_message_count': boundary, 'replacement_summary_reserve_tokens': summary_reserve,
+        'minimum_budget_tokens': minimum_input + budget['output_reserve'] + budget.get('estimation_margin_tokens', 0),
     }
-    if minimum_input >= token_threshold:
+    if budget_policy:
+        if (
+            minimum_input > config['token_cap'] or budget['minimum_budget_tokens'] > budget['capacity_tokens']
+            or not messages[:boundary] or not messages[boundary:]
+        ):
+            ensure_context_capacity(budget, input_cap=config['token_cap'])
+            return MessageSplit(system_messages, summary, [], messages, 'deferred_bounded', budget)
+    elif minimum_input >= token_threshold:
         return MessageSplit(system_messages, summary, [], messages, 'skipped_irreducible', budget)
     if not messages[:boundary] or not messages[boundary:]:
         return MessageSplit(system_messages, summary, [], messages)
@@ -124,19 +156,27 @@ async def compact_messages(
     if not split.compacted:
         return [*split.system_messages, *split.messages], split.summary, []
 
-    new_summary = await _generate_summary(
-        request,
-        form_data,
-        user,
-        model_id,
-        models,
-        split.compacted,
-        split.messages,
-        split.summary,
-        (await _load_config())['prompt_template'],
-        bypass_system_prompt,
-    )
-    new_summary = _validate_summary_text(new_summary)
+    try:
+        new_summary = await _generate_summary(
+            request, form_data, user, model_id, models, split.compacted, split.messages, split.summary,
+            (await _load_config())['prompt_template'], bypass_system_prompt,
+        )
+        new_summary = _validate_summary_text(new_summary)
+    except Exception as error:
+        if split.budget and split.budget.get('policy_model_id'):
+            raise ContextCompactionError(
+                'Context compaction failed validation; full history retained.',
+                budget={**split.budget, 'failure_reason': 'summary_validation_failed'},
+            ) from error
+        raise
+    if split.budget and split.budget.get('policy_model_id'):
+        after = {
+            **split.budget, 'summary': _estimate_tokens(f'[CONVERSATION SUMMARY]\n{new_summary}'),
+            'messages': split.budget['retained_input_tokens'],
+        }
+        after['input_tokens'] = after['system'] + after['tools'] + after['summary'] + after['messages']
+        after['budget_tokens'] = after['input_tokens'] + after['output_reserve'] + after['estimation_margin_tokens']
+        ensure_context_capacity(after, input_cap=after['compaction_input_cap'])
 
     chat_id = metadata.get('chat_id')
     checkpoint = split.messages[0]
@@ -352,7 +392,9 @@ def _build_context_usage(tokens: int, threshold: int) -> dict:
     }
 
 
-def estimate_context_breakdown(form_data: dict, summary: str | None, model_system: str | None = None) -> dict:
+def estimate_context_breakdown(
+    form_data: dict, summary: str | None, model_system: str | None = None, budget_policy: dict | None = None,
+) -> dict:
     """Approximate request components, including conversation and explicit output headroom.
 
     model_system is the model's own system prompt, which provider routes add after this runs.
@@ -373,13 +415,27 @@ def estimate_context_breakdown(form_data: dict, summary: str | None, model_syste
     }
     reserve = _output_reserve(form_data)
     capacity = _parse_positive_int((form_data.get('options') or {}).get('num_ctx'))
+    margin = 0
+    if budget_policy:
+        reserve = max(reserve, budget_policy['default_output_tokens'])
+        capacity = min(capacity or budget_policy['context_window_tokens'], budget_policy['context_window_tokens'])
+        margin = budget_policy['estimation_margin_tokens']
     return {
         **parts, 'source': 'estimated', 'input_tokens': sum(parts.values()),
         'output_reserve': reserve, 'output_reserve_source': 'explicit_limit' if reserve else 'unspecified',
-        'budget_tokens': sum(parts.values()) + reserve,
+        'budget_tokens': sum(parts.values()) + reserve + margin, 'estimation_margin_tokens': margin,
         'provider_formatting': 'not_measured', 'capacity_tokens': capacity,
         'capacity_source': 'request.options.num_ctx' if capacity else 'unavailable',
         'capacity_safety': 'not_verified',
+        **({
+            'policy_model_id': budget_policy['model_id'],
+            'capacity_source': 'external_model_policy:' + budget_policy['model_id'],
+            'compaction_input_threshold': budget_policy['input_compaction_threshold'],
+            'compaction_input_cap': budget_policy['input_compaction_cap'],
+            'retained_message_count': sum(
+                message.get('role') != 'system' for message in form_data.get('messages', [])
+            ),
+        } if budget_policy else {}),
     }
 
 
@@ -397,6 +453,7 @@ def _output_reserve(form_data: dict) -> int:
 def estimate_request_budget(
     messages: list[dict], system_prompt: str, summary: str | None,
     form_data: dict | None = None, model_system: str | None = None,
+    budget_policy: dict | None = None,
 ) -> dict:
     payload = form_data if form_data is not None else {
         'messages': [
@@ -405,7 +462,9 @@ def estimate_request_budget(
             *messages,
         ],
     }
-    breakdown = estimate_context_breakdown(payload, summary, model_system)
+    breakdown = estimate_context_breakdown(payload, summary, model_system, budget_policy)
+    if budget_policy:
+        return breakdown
     for idx in range(len(messages) - 1, -1, -1):
         if tokens := _reported_tokens(messages[idx]):
             input_tokens = tokens + _estimate_messages_tokens(messages[idx + 1:])
@@ -455,6 +514,15 @@ async def record_compaction_accounting(
         await Chats.upsert_message_to_chat_by_id_and_message_id(
             metadata['chat_id'], metadata['message_id'],
             {'contextBreakdown': after, 'contextCompactionAccounting': accounting}, touch=False,
+        )
+
+
+async def record_compaction_failure(metadata: dict, event_emitter, error: Exception, budget: dict | None = None):
+    failure = getattr(error, 'budget', None) or budget
+    if failure:
+        await record_compaction_accounting(
+            metadata, event_emitter, failure, failure, status='failed', dropped=0,
+            kept=failure.get('retained_message_count', 0),
         )
 
 
@@ -657,6 +725,7 @@ async def _generate_summary(
     compaction_model_id = context_compaction_model if context_compaction_model in models else model_id
     if compaction_model_id not in models:
         raise ValueError('No available model for context compaction')
+    summary_budget_policy = resolve_context_budget_policy({**models[compaction_model_id], 'id': compaction_model_id})
 
     summary_prompt_template = summary_prompt_template.strip() or DEFAULT_CONTEXT_COMPACTION_PROMPT
     summary_prompt_template = await prompt_template(summary_prompt_template, user)
@@ -702,6 +771,7 @@ async def _generate_summary(
     # A repeated or transformed boundary cannot safely identify the history to discard.
     if (
         form_data
+        and not summary_budget_policy
         and compaction_model_id == model_id
         and has_unique_prefix
         and sum(_message_prefix(message) == boundary_prefix for message in form_data['messages']) == 1
@@ -749,6 +819,9 @@ async def _generate_summary(
     }
 
     payload = apply_params_to_form_data(payload, models[compaction_model_id], system_model_params)
+    if summary_budget_policy:
+        apply_context_budget_policy(payload, summary_budget_policy, summary=True)
+        ensure_context_capacity(estimate_context_breakdown(payload, None, budget_policy=summary_budget_policy))
     response = await generate_chat_completion(request, form_data=payload, user=user)
     return _response_text(response)
 
